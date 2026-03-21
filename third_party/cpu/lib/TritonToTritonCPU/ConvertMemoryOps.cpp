@@ -13,6 +13,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "llvm/ADT/Sequence.h"
 
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/AxisInfo.h"
@@ -179,6 +180,7 @@ struct LoadOpConversion : public MemoryOpConversion<triton::LoadOp> {
     if (!triton::isTensorPointerType(ptr.getType())) {
       auto axisInfo = axisAnalysis.getAxisInfo(ptr);
       if (isContiguousRowMajorAccess(axisInfo, loadOp)) {
+        llvm::outs()<<"lowerToContiguousRowMajor.\n";
         return lowerToContiguousRowMajor(loadOp, rewriter);
       }
       if (useGatherScatter && succeeded(lowerToGather(loadOp, rewriter))) {
@@ -567,6 +569,7 @@ struct CpuLoadOpConversion : public MemoryOpConversion<triton::cpu::LoadOp> {
   LogicalResult
   matchAndRewrite(triton::cpu::LoadOp loadOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    llvm::outs()<<"CpuLoadOpConversion matchAndRewrite()\n";
     auto loc = loadOp.getLoc();
     auto memRef = loadOp.getSrc();
     auto rank = dyn_cast<MemRefType>(memRef.getType()).getRank();

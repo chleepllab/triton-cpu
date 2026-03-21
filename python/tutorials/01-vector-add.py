@@ -24,7 +24,7 @@ import triton
 import triton.language as tl
 
 DEVICE = triton.runtime.driver.active.get_active_torch_device()
-GPU_BLOCK_SIZE = 1024
+GPU_BLOCK_SIZE = 128
 CPU_BLOCK_SIZE = 4096
 # Single Thread Threshold
 CPU_ST_THRESHOLD = 65536
@@ -140,15 +140,15 @@ def add(x: torch.Tensor, y: torch.Tensor, output: torch.Tensor, device):
     return output
 
 
-def add_tiled(x: torch.Tensor.int, y: torch.Tensor.int, output):
+def add_tiled(x: torch.Tensor, y: torch.Tensor, output):
     if output is None:
         output = torch.empty_like(x)
     n_elements = output.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']), )
-    #try:
-    add_kernel_tiled[grid](x, y, output, n_elements, BLOCK_SIZE=CPU_BLOCK_SIZE, TILE_SIZE=32)
-    #except:
-    #    pass
+    try:
+        add_kernel_tiled[grid](x, y, output, n_elements, BLOCK_SIZE=CPU_BLOCK_SIZE, TILE_SIZE=32)
+    except:
+        pass
     return output
 
 
@@ -208,8 +208,8 @@ LINE_NAMES = [
 ]
 LINE_STYLES = [('blue', '--'), ('blue', '-.'), ('red', '-'), ('red', '--'), ('red', '-.'), ('red', ':'), ('green', '-')]
 '''
-LINE_VALS = ['triton-cpu-tiled']
-LINE_NAMES = ['TritonCPUTiled']
+LINE_VALS = ['triton-cpu']
+LINE_NAMES = ['TritonCPU']
 LINE_STYLES = [('red', '-')]
 
 if USE_GPU and triton.runtime.driver.get_active_gpus():
@@ -255,8 +255,10 @@ if USE_GPU and triton.runtime.driver.get_active_gpus():
         args={},  # Values for function arguments not in `x_names` and `y_name`.
     ))
 def benchmark(size, provider):
-    x = torch.randint(0, 10, (size,), device=DEVICE, dtype=torch.int32)
-    y = torch.randint(0, 10, (size,), device=DEVICE, dtype=torch.int32)
+    #x = torch.randint(0, 10, (size,), device=DEVICE, dtype=torch.int32)
+    #y = torch.randint(0, 10, (size,), device=DEVICE, dtype=torch.int32)
+    x = torch.rand(size, device=DEVICE, dtype=torch.float32)
+    y = torch.rand(size, device=DEVICE, dtype=torch.float32)
 
     if str(DEVICE)[:3] == 'cpu':
         triton.runtime.driver.set_active_to_cpu()

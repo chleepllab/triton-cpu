@@ -146,7 +146,7 @@ std::string translateLLVMIRToASM(
     shortPtr->setValue(true);
   }
   if (triton::tools::getBoolEnv("LLVM_IR_ENABLE_DUMP")) {
-    outs()<<"LLVM_IT_ENABLE_DUMP\n";
+    outs()<<"LLVM_IR_ENABLE_DUMP\n";
     auto optIt = options.find("print-after-all");
     if (optIt != options.end()) {
       auto optPtr = static_cast<llvm::cl::opt<bool> *>(optIt->second);

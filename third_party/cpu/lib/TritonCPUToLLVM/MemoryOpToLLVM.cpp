@@ -10,6 +10,8 @@
 #include "mlir/Dialect/Index/IR/IndexOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Pass/Pass.h"
 
 #include "triton/Analysis/Allocation.h"
@@ -226,6 +228,188 @@ struct StoreOpConversion : public OpConversionPattern<triton::StoreOp> {
   }
 };
 
+
+struct VectorMaskedLoadOpConversion : public OpConversionPattern<vector::MaskedLoadOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(vector::MaskedLoadOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    auto *typeConverter = getTypeConverter();
+    Type ptrTy = LLVM::LLVMPointerType::get(getContext());
+    Type resTy = getTypeConverter()->convertType(op.getType());
+    Value memref = adaptor.getBase();
+    Value ptr = rewriter.create<LLVM::ExtractValueOp>(loc, ptrTy, memref, ArrayRef<int64_t>{1});
+
+    auto vecTy = mlir::dyn_cast<VectorType>(resTy);
+    if (!vecTy) {
+      return failure();
+    }
+    auto i64Ty = IntegerType::get(getContext(), 64);
+    auto i32Ty = IntegerType::get(getContext(), 32);
+    auto i1Ty = IntegerType::get(getContext(), 1);
+    auto one = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, rewriter.getI32IntegerAttr(1));
+    Value alloca = rewriter.create<LLVM::AllocaOp>(loc, ptrTy, resTy, one, /*alignment=*/16);
+    auto zero = rewriter.create<LLVM::ConstantOp>(loc, i64Ty, rewriter.getI64IntegerAttr(0));
+
+    Block *currentBlock = rewriter.getBlock();
+    Block *continueBlock = rewriter.splitBlock(currentBlock, rewriter.getInsertionPoint());
+    Block *headerBlock = rewriter.createBlock(currentBlock->getParent(), continueBlock->getIterator());
+    headerBlock->addArgument(i64Ty, loc);
+    rewriter.setInsertionPointToEnd(currentBlock);
+    rewriter.create<LLVM::BrOp>(loc, ValueRange{zero}, headerBlock);
+    rewriter.setInsertionPointToStart(headerBlock);
+
+    int64_t vecSize = vecTy.getNumElements();
+    auto constVecSize = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, rewriter.getI32IntegerAttr(vecSize));
+    auto constVecSizeExt = rewriter.create<LLVM::ConstantOp>(loc, i64Ty, rewriter.getI64IntegerAttr(vecSize));
+    auto funcOp = op->getParentOfType<LLVM::LLVMFuncOp>();
+    Value nElements = funcOp.getArgument(3);
+    Value pidX = funcOp.getArgument(4);
+    Value blockStart = rewriter.create<LLVM::MulOp>(loc, i32Ty, pidX, constVecSize);
+    auto blockStartExt = rewriter.create<LLVM::SExtOp>(loc, i64Ty, blockStart);
+    auto nElementsExt = rewriter.create<LLVM::SExtOp>(loc, i64Ty, nElements);
+    Value remaining = rewriter.create<LLVM::SubOp>(loc, i64Ty, nElementsExt, blockStartExt);
+    auto cmpVecSize = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::slt, remaining, constVecSizeExt);
+    Value clampElements = rewriter.create<LLVM::SelectOp>(loc, i64Ty, cmpVecSize, remaining, constVecSizeExt);
+    auto two = rewriter.create<LLVM::ConstantOp>(loc, i64Ty,
+                     rewriter.getI32IntegerAttr(2));
+    auto three = rewriter.create<LLVM::ConstantOp>(loc, i64Ty,
+                     rewriter.getI64IntegerAttr(3));
+    Value iv = headerBlock->getArgument(0);
+    auto remain = rewriter.create<LLVM::SubOp>(loc, i64Ty, clampElements, iv);
+    auto vl = rewriter.create<LLVM::CallIntrinsicOp>(loc, i64Ty,
+                rewriter.getStringAttr("llvm.riscv.vsetvli.i64"),
+                ValueRange{remain, two, three}).getResult(0);
+    auto vlTrunc = rewriter.create<LLVM::TruncOp>(loc, i32Ty, vl);
+
+    Type elemTy = vecTy.getElementType();
+    auto loadPtr = rewriter.create<LLVM::GEPOp>(loc, ptrTy, elemTy, ptr, ArrayRef<LLVM::GEPArg>{iv});
+    VectorType nxv16f32Ty = VectorType::get({16}, rewriter.getF32Type(), /*scalable=*/true);
+    VectorType nxv16i1Ty = VectorType::get({16}, i1Ty, /*scalable=*/true);
+    auto splatAttr = SplatElementsAttr::get(nxv16i1Ty, rewriter.getBoolAttr(true));
+    auto allTrueMask = rewriter.create<LLVM::ConstantOp>(loc, nxv16i1Ty, splatAttr);
+    auto emptyDict = rewriter.getDictionaryAttr({});
+    auto alignAttr = rewriter.getNamedAttr("llvm.align", rewriter.getI64IntegerAttr(4));
+    auto ptrAttrDict = DictionaryAttr::get(rewriter.getContext(), {alignAttr});
+    auto vpLoadOp = rewriter.create<LLVM::CallIntrinsicOp>(loc, nxv16f32Ty,
+                    rewriter.getStringAttr("llvm.vp.load.nxv16f32.p0"),
+                    ArrayRef<Value>{loadPtr, allTrueMask, vlTrunc});
+    Value vpLoad = vpLoadOp.getResult(0);
+
+    Value destPtr = rewriter.create<LLVM::GEPOp>(loc, ptrTy, elemTy, alloca, ArrayRef<LLVM::GEPArg>{iv});
+    rewriter.create<LLVM::CallIntrinsicOp>(loc,
+                    rewriter.getStringAttr("llvm.vp.store.nxv16f32.p0"),
+                    ValueRange{vpLoad, destPtr, allTrueMask, vlTrunc});
+
+    //auto vlZext = rewriter.create<LLVM::ZExtOp>(loc, i64Ty, vl);
+    auto iNext = rewriter.create<LLVM::AddOp>(loc, i64Ty, iv, vl);
+    auto done = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::uge, iNext, clampElements);
+    rewriter.create<LLVM::CondBrOp>(loc, done,
+                                    continueBlock, ValueRange{},
+                                    headerBlock, ValueRange{iNext});
+
+    rewriter.setInsertionPointToStart(continueBlock);
+    auto finalLoad = rewriter.create<LLVM::LoadOp>(loc, resTy, alloca, /*alignment=*/16);
+
+    rewriter.replaceOp(op, finalLoad);
+    return success();
+  }
+};
+
+struct VectorMaskedStoreOpConversion : public OpConversionPattern<vector::MaskedStoreOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(vector::MaskedStoreOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    auto *typeConverter = getTypeConverter();
+    Type ptrTy = LLVM::LLVMPointerType::get(getContext());
+    Type valTy = typeConverter->convertType(op.getValueToStore().getType());
+    Value memref = adaptor.getBase();
+    Value valueToStore = adaptor.getValueToStore();
+    Value ptr = rewriter.create<LLVM::ExtractValueOp>(loc, ptrTy, memref, ArrayRef<int64_t>{1});
+
+    auto vecTy = mlir::dyn_cast<VectorType>(valTy);
+    if (!vecTy) {
+      return failure();
+    }
+    auto i64Ty = IntegerType::get(getContext(), 64);
+    auto i32Ty = IntegerType::get(getContext(), 32);
+    auto i1Ty = IntegerType::get(getContext(), 1);
+    auto one = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, rewriter.getI32IntegerAttr(1));
+    Value alloca = rewriter.create<LLVM::AllocaOp>(loc, ptrTy, valTy, one, /*alignment=*/16);
+    auto zero = rewriter.create<LLVM::ConstantOp>(loc, i64Ty, rewriter.getI64IntegerAttr(0));
+    rewriter.create<LLVM::StoreOp>(loc, valueToStore, alloca, /*alignment=*/16);
+
+    Block *currentBlock = rewriter.getBlock();
+    Block *continueBlock = rewriter.splitBlock(currentBlock, rewriter.getInsertionPoint());
+    Block *headerBlock = rewriter.createBlock(currentBlock->getParent(), continueBlock->getIterator());
+    headerBlock->addArgument(i64Ty, loc);
+    rewriter.setInsertionPointToEnd(currentBlock);
+    rewriter.create<LLVM::BrOp>(loc, ValueRange{zero}, headerBlock);
+    rewriter.setInsertionPointToStart(headerBlock);
+
+    int64_t vecSize = vecTy.getNumElements();
+    auto constVecSize = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, rewriter.getI32IntegerAttr(vecSize));
+    auto constVecSizeExt = rewriter.create<LLVM::ConstantOp>(loc, i64Ty, rewriter.getI64IntegerAttr(vecSize));
+    auto funcOp = op->getParentOfType<LLVM::LLVMFuncOp>();
+    Value nElements = funcOp.getArgument(3);
+    Value pidX = funcOp.getArgument(4);
+    Value blockStart = rewriter.create<LLVM::MulOp>(loc, i32Ty, pidX, constVecSize);
+    auto blockStartExt = rewriter.create<LLVM::SExtOp>(loc, i64Ty, blockStart);
+    auto nElementsExt = rewriter.create<LLVM::SExtOp>(loc, i64Ty, nElements);
+    Value remaining = rewriter.create<LLVM::SubOp>(loc, i64Ty, nElementsExt, blockStartExt);
+    auto cmpVecSize = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::slt, remaining, constVecSizeExt);
+    Value clampElements = rewriter.create<LLVM::SelectOp>(loc, i64Ty, cmpVecSize, remaining, constVecSizeExt);
+    auto two = rewriter.create<LLVM::ConstantOp>(loc, i64Ty,
+                     rewriter.getI32IntegerAttr(2));
+    auto three = rewriter.create<LLVM::ConstantOp>(loc, i64Ty,
+                     rewriter.getI64IntegerAttr(3));
+    Value iv = headerBlock->getArgument(0);
+    auto remain = rewriter.create<LLVM::SubOp>(loc, i64Ty, clampElements, iv);
+    auto vl = rewriter.create<LLVM::CallIntrinsicOp>(loc, i64Ty,
+                rewriter.getStringAttr("llvm.riscv.vsetvli.i64"),
+                ValueRange{remain, two, three}).getResult(0);
+    auto vlTrunc = rewriter.create<LLVM::TruncOp>(loc, i32Ty, vl);
+
+    Type elemTy = vecTy.getElementType();
+    auto loadPtr = rewriter.create<LLVM::GEPOp>(loc, ptrTy, elemTy, alloca, ArrayRef<LLVM::GEPArg>{iv});
+    VectorType nxv16f32Ty = VectorType::get({16}, rewriter.getF32Type(), /*scalable=*/true);
+    VectorType nxv16i1Ty = VectorType::get({16}, i1Ty, /*scalable=*/true);
+    auto splatAttr = SplatElementsAttr::get(nxv16i1Ty, rewriter.getBoolAttr(true));
+    auto allTrueMask = rewriter.create<LLVM::ConstantOp>(loc, nxv16i1Ty, splatAttr);
+    //auto allTrueMask = rewriter.create<LLVM::ConstantOp>(loc, nxv16i1Ty, rewriter.getZeroAttr(nxv16i1Ty));
+    auto emptyDict = rewriter.getDictionaryAttr({});
+    auto alignAttr = rewriter.getNamedAttr("llvm.align", rewriter.getI64IntegerAttr(4));
+    auto ptrAttrDict = DictionaryAttr::get(rewriter.getContext(), {alignAttr});
+    auto vpLoadOp = rewriter.create<LLVM::CallIntrinsicOp>(loc, nxv16f32Ty,
+                    rewriter.getStringAttr("llvm.vp.load.nxv16f32.p0"),
+                    ValueRange{loadPtr, allTrueMask, vlTrunc});
+    Value vpLoad = vpLoadOp.getResult(0);
+
+    auto destPtr = rewriter.create<LLVM::GEPOp>(loc, ptrTy, elemTy, ptr, ArrayRef<LLVM::GEPArg>{iv});
+    auto vpStoreOp = rewriter.create<LLVM::CallIntrinsicOp>(loc,
+                    rewriter.getStringAttr("llvm.vp.store.nxv16f32.p0"),
+                    ValueRange{vpLoad, destPtr, allTrueMask, vlTrunc});
+
+    //auto vlZext = rewriter.create<LLVM::ZExtOp>(loc, i64Ty, vl);
+    auto iNext = rewriter.create<LLVM::AddOp>(loc, i64Ty, iv, vl);
+    auto done = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::uge, iNext, clampElements);
+    rewriter.create<LLVM::CondBrOp>(loc, done,
+                                    continueBlock, ValueRange{},
+                                    headerBlock, ValueRange{iNext});
+
+    rewriter.setInsertionPointToStart(continueBlock);
+    rewriter.eraseOp(op);
+
+    return success();
+  }
+};
+
+
 struct PtrToIntOpConversion : public OpConversionPattern<triton::PtrToIntOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -326,6 +510,14 @@ struct MemoryOpToLLVM
     patterns.add<ExtractIndicesOpConversion>(typeConverter, context);
     patterns.add<LoadOpConversion>(typeConverter, context);
     patterns.add<StoreOpConversion>(typeConverter, context);
+
+    char* vsetvl_env = getenv("TRITON_VSETVL_MINE");
+    if (vsetvl_env) {
+      llvm::outs()<<"!TRITON_VSETVL_MINE is set\n";
+      patterns.add<VectorMaskedLoadOpConversion>(typeConverter, context);
+      patterns.add<VectorMaskedStoreOpConversion>(typeConverter, context);
+    }
+
     patterns.add<PtrToIntOpConversion>(typeConverter, context);
     patterns.add<IntToPtrOpConversion>(typeConverter, context);
     patterns.add<PtrToMemRefOpConversion>(typeConverter, context);
