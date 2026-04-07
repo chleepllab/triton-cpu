@@ -229,6 +229,43 @@ struct StoreOpConversion : public OpConversionPattern<triton::StoreOp> {
 };
 
 
+static Value getClampElementsGeneric(Value mask, int64_t vecSize, ConversionPatternRewriter &rewriter, Location loc) {
+  auto i64Ty = IntegerType::get(rewriter.getContext(), 64);
+  auto constVecSizeExt = rewriter.create<LLVM::ConstantOp>(loc, i64Ty, rewriter.getI64IntegerAttr(vecSize));
+  Value nElements = nullptr;
+  Value blockStart = nullptr;
+  if (auto cmpOp = mask.getDefiningOp<arith::CmpIOp>()) {
+    if (cmpOp.getPredicate() == arith::CmpIPredicate::slt) {
+      Value rhs = cmpOp.getRhs();
+      if (auto b = rhs.getDefiningOp<vector::BroadcastOp>()) nElements = b.getSource();
+      else if (auto s = rhs.getDefiningOp<vector::SplatOp>()) nElements = s.getInput();
+      Value lhs = cmpOp.getLhs();
+      if (auto add = lhs.getDefiningOp<arith::AddIOp>()) {
+        auto extractSrc = [&](Value v) -> Value {
+          if (auto b = v.getDefiningOp<vector::BroadcastOp>()) return b.getSource();
+          if (auto s = v.getDefiningOp<vector::SplatOp>()) return s.getInput();
+          return nullptr;
+        };
+        blockStart = extractSrc(add.getLhs());
+        if (!blockStart) blockStart = extractSrc(add.getRhs());
+      }
+    }
+  }
+  if (nElements && blockStart) {
+    auto ext = [&](Value v) -> Value {
+      if (v.getType().isInteger(64)) return v;
+      return rewriter.create<LLVM::SExtOp>(loc, i64Ty, v);
+    };
+    Value nExt = ext(nElements);
+    Value bExt = ext(blockStart);
+    Value remaining = rewriter.create<LLVM::SubOp>(loc, i64Ty, nExt, bExt);
+    auto cmpVecSize = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::slt, remaining, constVecSizeExt);
+    Value clampElements = rewriter.create<LLVM::SelectOp>(loc, i64Ty, cmpVecSize, remaining, constVecSizeExt);
+    return clampElements;
+  }
+  return constVecSizeExt;
+}
+
 struct VectorMaskedLoadOpConversion : public OpConversionPattern<vector::MaskedLoadOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -262,7 +299,7 @@ struct VectorMaskedLoadOpConversion : public OpConversionPattern<vector::MaskedL
     rewriter.setInsertionPointToStart(headerBlock);
 
     int64_t vecSize = vecTy.getNumElements();
-    auto constVecSize = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, rewriter.getI32IntegerAttr(vecSize));
+    /*auto constVecSize = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, rewriter.getI32IntegerAttr(vecSize));
     auto constVecSizeExt = rewriter.create<LLVM::ConstantOp>(loc, i64Ty, rewriter.getI64IntegerAttr(vecSize));
     auto funcOp = op->getParentOfType<LLVM::LLVMFuncOp>();
     Value nElements = funcOp.getArgument(3);
@@ -272,7 +309,8 @@ struct VectorMaskedLoadOpConversion : public OpConversionPattern<vector::MaskedL
     auto nElementsExt = rewriter.create<LLVM::SExtOp>(loc, i64Ty, nElements);
     Value remaining = rewriter.create<LLVM::SubOp>(loc, i64Ty, nElementsExt, blockStartExt);
     auto cmpVecSize = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::slt, remaining, constVecSizeExt);
-    Value clampElements = rewriter.create<LLVM::SelectOp>(loc, i64Ty, cmpVecSize, remaining, constVecSizeExt);
+    Value clampElements = rewriter.create<LLVM::SelectOp>(loc, i64Ty, cmpVecSize, remaining, constVecSizeExt);*/
+    Value clampElements = getClampElementsGeneric(op.getMask(), vecSize, rewriter, loc);
     auto two = rewriter.create<LLVM::ConstantOp>(loc, i64Ty,
                      rewriter.getI32IntegerAttr(2));
     auto three = rewriter.create<LLVM::ConstantOp>(loc, i64Ty,
@@ -353,7 +391,7 @@ struct VectorMaskedStoreOpConversion : public OpConversionPattern<vector::Masked
     rewriter.setInsertionPointToStart(headerBlock);
 
     int64_t vecSize = vecTy.getNumElements();
-    auto constVecSize = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, rewriter.getI32IntegerAttr(vecSize));
+    /*auto constVecSize = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, rewriter.getI32IntegerAttr(vecSize));
     auto constVecSizeExt = rewriter.create<LLVM::ConstantOp>(loc, i64Ty, rewriter.getI64IntegerAttr(vecSize));
     auto funcOp = op->getParentOfType<LLVM::LLVMFuncOp>();
     Value nElements = funcOp.getArgument(3);
@@ -363,7 +401,8 @@ struct VectorMaskedStoreOpConversion : public OpConversionPattern<vector::Masked
     auto nElementsExt = rewriter.create<LLVM::SExtOp>(loc, i64Ty, nElements);
     Value remaining = rewriter.create<LLVM::SubOp>(loc, i64Ty, nElementsExt, blockStartExt);
     auto cmpVecSize = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::slt, remaining, constVecSizeExt);
-    Value clampElements = rewriter.create<LLVM::SelectOp>(loc, i64Ty, cmpVecSize, remaining, constVecSizeExt);
+    Value clampElements = rewriter.create<LLVM::SelectOp>(loc, i64Ty, cmpVecSize, remaining, constVecSizeExt);*/
+    Value clampElements = getClampElementsGeneric(op.getMask(), vecSize, rewriter, loc);
     auto two = rewriter.create<LLVM::ConstantOp>(loc, i64Ty,
                      rewriter.getI32IntegerAttr(2));
     auto three = rewriter.create<LLVM::ConstantOp>(loc, i64Ty,
